@@ -22,7 +22,8 @@ In [Part 0x00](/posts/kerberos-attacks-part0x0/), we followed a Kerberos ticket 
 [III. Constrained Delegation](#constrained)<br>
 [IV. Resource-Based Constrained Delegation](#rbcd)<br>
 [V. S4U2Self & Protocol Transition](#s4u2self)<br>
-[VI. What to Check During an AD Review](#review)<br>
+[VI. Delegation Abuse Scenarios](#abuse-scenarios)<br>
+[VII. What to Check During an AD Review](#review)<br>
 [Conclusion](#conclusion)<br>
 
 ---
@@ -102,7 +103,37 @@ Suppose Alice signs in to the web application using a method that provides no Ke
 
 ---
 
-# VI. What to Check During an AD Review {#review}
+# VI. Delegation Abuse Scenarios {#abuse-scenarios}
+
+## 1. Unconstrained Delegation on a Compromised Frontend
+
+Suppose `WEBSRV` is compromised. If Alice's client has already forwarded TGT credentials to that frontend, those credentials can expose services outside the application. The delegation flag establishes the exposure, while an actual forwarded credential and the identity's effective permissions determine the impact. A privileged or replication-capable identity raises the stakes considerably. A ticket issued for the web service alone does not establish that credentials were forwarded.
+
+The same trust issue applies when an unexpected endpoint can receive authentication for a legitimate service account. In an incident review, compare recent DNS and SPN changes with the service inventory. Check whether the registered name still resolves to infrastructure approved to run that service, especially when a privileged system authenticated to an unexpected destination.
+
+## 2. Classic KCD With Protocol Transition
+
+If the frontend identity is compromised, protocol transition lets it assert an eligible user to the KDC without a fresh sign-in from that user. In our example, the delegation points to a database service. The immediate exposure is the database access that a represented identity would have there. Record the account that owns the backend SPN and check which application and infrastructure services share that identity. A service account shared across workloads makes the scope harder to assess from the SPN list alone.
+
+## 3. Classic KCD With Kerberos Only
+
+With **Use Kerberos only**, a normal delegation request requires suitable forwardable evidence for the user at the frontend. A stolen frontend secret and a forwarded user credential are two distinct incident findings. Check which users actually authenticate to the frontend, whether privileged accounts are eligible for delegation, and whether other delegation relationships overlap with the same account.
+
+## 4. Resource-Based Constrained Delegation
+
+An unauthorized change to the delegation descriptor on `DBSRV` changes who the KDC trusts to represent users at that resource. The central audit question is whether the object ACL allows an unexpected principal to change the policy. Compare the descriptor with the approved configuration, then review direct and inherited permissions separately. Machine-account creation policy affects how new computer identities enter the directory. Lowering the quota leaves existing service identities and excessive object permissions in place.
+
+### NTLM Relay and Directory Changes
+
+An NTLM relay into a directory service can turn an authentication exposure into a persistent change to the backend's delegation policy. The directory still evaluates the relayed identity's write permissions. Review LDAP signing for unsigned LDAP connections, channel binding for TLS-protected SASL authentication, and whether NTLM is needed on the systems involved. During triage, establish which identity changed the object, which principal the new descriptor trusts, and whether backend access followed.
+
+### Reflective RBCD and Overlapping Policies
+
+Reflective RBCD illustrates why classic KCD and RBCD need to be reviewed together. A frontend can be a delegation requester in one relationship and a delegation target in another. When reviewing a **Kerberos only** frontend, inspect its inbound delegation policy and who can modify it alongside its outbound KCD targets. The KCD checkbox describes one relationship in that configuration.
+
+---
+
+# VII. What to Check During an AD Review {#review}
 
 ## 1. Configuration and Impact
 
@@ -110,7 +141,41 @@ Suppose Alice signs in to the web application using a method that provides no Ke
 2. Review whether privileged users can be delegated. Check **Account is sensitive and cannot be delegated** and **Protected Users** membership, and test compatibility before changing either control. [Microsoft protected accounts guidance](https://learn.microsoft.com/en-us/windows-server/security/windows-authentication/how-to-configure-protected-accounts)
 3. Check what the backend actually grants the represented user. The same delegation relationship can have very different impact depending on whether the identity can read a single database or administer the host.
 
-## 2. What the Logs Tell You
+## 2. Inspect the Frontend and Backend From Windows
+
+On a workstation with the Active Directory PowerShell module, inspect the two known objects. This example assumes both identities are computer accounts. If the application runs as a dedicated user or gMSA, inspect that account instead.
+
+```powershell
+Import-Module ActiveDirectory
+
+Get-ADComputer -Identity 'WEBSRV' -Properties `
+    TrustedForDelegation, TrustedToAuthForDelegation, 'msDS-AllowedToDelegateTo' |
+    Select-Object Name, TrustedForDelegation, TrustedToAuthForDelegation, 'msDS-AllowedToDelegateTo'
+
+$backend = Get-ADComputer -Identity 'DBSRV' -Properties PrincipalsAllowedToDelegateToAccount
+$backend | Select-Object Name, PrincipalsAllowedToDelegateToAccount
+
+Get-Acl -LiteralPath "AD:\$($backend.DistinguishedName)" |
+    Select-Object -ExpandProperty Access
+```
+
+The first query shows the frontend's delegation flags and outbound SPNs. The second shows the backend's configured RBCD principals. The last reads the ACL on the **backend object**. Review ACE scope and inheritance before attributing effective write access to a principal.
+
+## 3. Inspect the Same Objects From Linux
+
+With OpenLDAP's `ldapsearch` and an existing Kerberos login, a base-scope search reads one known object. Substitute the distinguished names and domain controller from your inventory. The backend attribute may appear as a base64 value because LDAP returns a binary security descriptor.
+
+```sh
+ldapsearch -LLL -Y GSSAPI -H ldaps://dc01.example.test \
+  -b 'CN=WEBSRV,CN=Computers,DC=example,DC=test' -s base '(objectClass=computer)' \
+  sAMAccountName userAccountControl msDS-AllowedToDelegateTo
+
+ldapsearch -LLL -Y GSSAPI -H ldaps://dc01.example.test \
+  -b 'CN=DBSRV,CN=Computers,DC=example,DC=test' -s base '(objectClass=computer)' \
+  sAMAccountName msDS-AllowedToActOnBehalfOfOtherIdentity
+```
+
+## 4. What the Logs Tell You
 
 | Event | What to look for |
 | :--- | :--- |
@@ -119,6 +184,16 @@ Suppose Alice signs in to the web application using a method that provides no Ke
 | **4624** on the backend | Successful logon. Check the account, authentication package, logon type and source address where recorded. |
 
 Start with one known-good application request so you know what normal delegation looks like. A `4769` can show successful ticket issuance without the ticket ever being presented to the backend. A matching `4624` shows a logon, while database or application logs tell you what the session actually did. An existing delegation can be used without a new directory change, so a missing `5136` settles very little on its own. [Microsoft audit policy](https://learn.microsoft.com/windows-server/identity/ad-ds/plan/security-best-practices/advanced-audit-policy-configuration), [4769](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4769), [4624](https://learn.microsoft.com/windows/security/threat-protection/auditing/event-4624)
+
+For a first look, run the following on the relevant domain controller with permission to read the Security log. Use the same time window on the backend and switch the event filter to `4624`.
+
+```powershell
+Get-WinEvent -FilterHashtable @{
+    LogName   = 'Security'
+    Id        = 5136, 4769
+    StartTime = (Get-Date).AddHours(-2)
+} -MaxEvents 100 | Select-Object TimeCreated, Id, Message
+```
 
 ---
 
